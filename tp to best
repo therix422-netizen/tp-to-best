@@ -1,0 +1,538 @@
+-- ============================================================
+-- TELEPORT TO BEST ANIMAL SCRIPT (SIMPLIFIED)
+-- ============================================================
+
+-- Services
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local TeleportService = game:GetService("TeleportService")
+
+-- Modules
+local Packages = ReplicatedStorage:WaitForChild("Packages")
+local Datas = ReplicatedStorage:WaitForChild("Datas")
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Utils = ReplicatedStorage:WaitForChild("Utils")
+
+local Synchronizer = require(Packages:WaitForChild("Synchronizer"))
+local AnimalsData = require(Datas:WaitForChild("Animals"))
+local RaritiesData = require(Datas:WaitForChild("Rarities"))
+local AnimalsShared = require(Shared:WaitForChild("Animals"))
+local NumberUtils = require(Utils:WaitForChild("NumberUtils"))
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ============================================================
+-- HELPER FUNCTIONS
+-- ============================================================
+
+local function getHRP()
+    local character = LocalPlayer.Character
+    if not character then return nil end
+    return character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("UpperTorso")
+end
+
+local function isMyBaseAnimal(animalData)
+    if not animalData or not animalData.plot then return false end
+    
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return false end
+    
+    local plot = plots:FindFirstChild(animalData.plot)
+    if not plot then return false end
+    
+    -- Use Synchronizer to check owner
+    local channel = Synchronizer:Get(plot.Name)
+    if channel then
+        local owner = channel:Get("Owner")
+        if owner then
+            if typeof(owner) == "Instance" and owner:IsA("Player") then
+                return owner.UserId == LocalPlayer.UserId
+            elseif typeof(owner) == "table" and owner.UserId then
+                return owner.UserId == LocalPlayer.UserId
+            elseif typeof(owner) == "Instance" then
+                return owner == LocalPlayer
+            end
+        end
+    end
+    
+    -- Check PlotSign.YourBase as fallback
+    local sign = plot:FindFirstChild("PlotSign")
+    if sign then
+        local yourBase = sign:FindFirstChild("YourBase")
+        if yourBase and yourBase:IsA("BillboardGui") then
+            return yourBase.Enabled == true
+        end
+    end
+    
+    return false
+end
+
+local function getSafeOutsideDecorPos(plot, targetPos, fromPos)
+    local decorations = plot:FindFirstChild("Decorations")
+    if not decorations then return targetPos end
+    
+    local side3Folder = decorations:FindFirstChild("Side 3")
+    if not side3Folder then return targetPos end
+    
+    -- Scan for bounds
+    local minX, minY, minZ = math.huge, math.huge, math.huge
+    local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+    local found = false
+    
+    local function scan(obj)
+        for _, child in ipairs(obj:GetChildren()) do
+            if child:IsA("BasePart") then
+                found = true
+                local p = child.Position
+                minX = math.min(minX, p.X)
+                minY = math.min(minY, p.Y)
+                minZ = math.min(minZ, p.Z)
+                maxX = math.max(maxX, p.X)
+                maxY = math.max(maxY, p.Y)
+                maxZ = math.max(maxZ, p.Z)
+            else
+                scan(child)
+            end
+        end
+    end
+    
+    scan(side3Folder)
+    if not found then return targetPos end
+    
+    local center = Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
+    local halfSize = Vector3.new((maxX - minX) * 0.5, (maxY - minY) * 0.5, (maxZ - minZ) * 0.5)
+    
+    -- Convert target to local space
+    local localTarget = targetPos - center
+    local insideX = math.abs(localTarget.X) <= halfSize.X
+    local insideZ = math.abs(localTarget.Z) <= halfSize.Z
+    
+    -- If already outside, return as-is
+    if not (insideX and insideZ) then
+        return targetPos
+    end
+    
+    -- Calculate escape direction
+    local src = fromPos and (fromPos - center) or localTarget
+    local dir = Vector3.new(src.X, 0, src.Z)
+    
+    if dir.Magnitude < 1e-3 then
+        dir = Vector3.new(0, 0, 1)
+    end
+    
+    local dirUnit = dir.Unit
+    local MARGIN = 4
+    
+    -- Calculate intersection with bounds
+    local tx, tz = math.huge, math.huge
+    
+    if dirUnit.X ~= 0 then
+        local boundX = (dirUnit.X > 0) and halfSize.X or -halfSize.X
+        tx = boundX / dirUnit.X
+    end
+    
+    if dirUnit.Z ~= 0 then
+        local boundZ = (dirUnit.Z > 0) and halfSize.Z or -halfSize.Z
+        tz = boundZ / dirUnit.Z
+    end
+    
+    local tHit = math.min(tx, tz)
+    if tHit == math.huge then return targetPos end
+    
+    -- Calculate exit point with margin
+    local boundaryLocal = dirUnit * (tHit + MARGIN)
+    local worldPos = center + boundaryLocal
+    
+    return Vector3.new(worldPos.X, targetPos.Y, worldPos.Z)
+end
+
+local function tpNearPlotIfFar(animalData)
+    local hrp = getHRP()
+    if not hrp or not animalData or not animalData.plot then return end
+
+    local plot = workspace.Plots:FindFirstChild(animalData.plot)
+    if not plot then return end
+
+    local plotPos = plot:GetPivot().Position
+
+    -- If close enough already → skip
+    if (hrp.Position - plotPos).Magnitude <= 100 then
+        return
+    end
+
+    local decorations = plot:FindFirstChild("Decorations")
+    local side3 = decorations and decorations:FindFirstChild("Side 3") or nil
+
+    -- Get bounds or use plot center
+    local center = plotPos
+    if side3 then
+        local minX, minZ = math.huge, math.huge
+        local maxX, maxZ = -math.huge, -math.huge
+        
+        local function scan(obj)
+            for _, child in ipairs(obj:GetChildren()) do
+                if child:IsA("BasePart") then
+                    local p = child.Position
+                    minX = math.min(minX, p.X)
+                    minZ = math.min(minZ, p.Z)
+                    maxX = math.max(maxX, p.X)
+                    maxZ = math.max(maxZ, p.Z)
+                else
+                    scan(child)
+                end
+            end
+        end
+        
+        scan(side3)
+        center = Vector3.new((minX + maxX) * 0.5, plotPos.Y, (minZ + maxZ) * 0.5)
+    end
+
+    -- Vector from plot center to player
+    local dir = (hrp.Position - center).Unit
+    local distanceFromPlot = 70
+    local y = center.Y + 4
+
+    -- Final position: CENTER + DIR * distance
+    local finalPos = Vector3.new(
+        center.X + dir.X * distanceFromPlot,
+        y,
+        center.Z + dir.Z * distanceFromPlot
+    )
+
+    -- Face toward plot
+    hrp.CFrame = CFrame.new(finalPos, center)
+end
+
+local function teleportToAnimal(animalData)
+    local character = LocalPlayer.Character
+    if not character or not character:FindFirstChild("HumanoidRootPart") then
+        return false
+    end
+    
+    local humanoid = character:FindFirstChild("Humanoid")
+    local hrp = character.HumanoidRootPart
+    if not humanoid or not hrp then return false end
+    
+    -- Find plot
+    local plot = workspace.Plots:FindFirstChild(animalData.plot)
+    if not plot then
+        return false
+    end
+    
+    -- Find target position
+    local targetPos = Vector3.new(0, 10, 0)
+    
+    local podiums = plot:FindFirstChild("AnimalPodiums")
+    local animalFolder = podiums and podiums:FindFirstChild(animalData.slot)
+    
+    local allParts = {}
+    local function scan(obj)
+        for _, child in ipairs(obj:GetChildren()) do
+            if child:IsA("BasePart") then
+                table.insert(allParts, child)
+            else
+                scan(child)
+            end
+        end
+    end
+    
+    if animalFolder then
+        scan(animalFolder)
+    end
+    
+    if #allParts > 0 then
+        local closest, minDist = nil, math.huge
+        local hrpPos = hrp.Position
+        
+        for _, part in ipairs(allParts) do
+            local dist = (part.Position - hrpPos).Magnitude
+            if dist < minDist then
+                minDist = dist
+                closest = part
+            end
+        end
+        
+        if closest then
+            targetPos = closest.Position
+        end
+    else
+        -- Fallback to spawn
+        local spawnPart = plot:FindFirstChild("Spawn")
+        if spawnPart and spawnPart:IsA("BasePart") then
+            targetPos = Vector3.new(spawnPart.Position.X, targetPos.Y, spawnPart.Position.Z)
+        else
+            local plotPart = plot:FindFirstChildWhichIsA("BasePart")
+            if plotPart then
+                targetPos = Vector3.new(plotPart.Position.X, targetPos.Y, plotPart.Position.Z)
+            end
+        end
+    end
+    
+    local animalY = targetPos.Y
+    local highAnimal = animalY > 10
+    local currentPos = hrp.Position
+    
+    -- Use carpet if available for safe teleport
+    local carpet = LocalPlayer.Backpack:FindFirstChild("Flying Carpet")
+    if carpet then
+        humanoid:EquipTool(carpet)
+    end
+    
+    local carpetPart = workspace.Map:FindFirstChild("Carpet")
+    if carpetPart and carpetPart:IsA("BasePart") then
+        -- Simple carpet teleport logic
+        local cf = carpetPart.CFrame
+        local size = carpetPart.Size
+        local halfX = size.X / 2
+        local halfZ = size.Z / 2
+        
+        -- Convert player position to carpet's local space
+        local localPos = cf:PointToObjectSpace(currentPos)
+        local clampedX = math.clamp(localPos.X, -halfX, halfX)
+        local clampedZ = math.clamp(localPos.Z, -halfZ, halfZ)
+        
+        -- Find nearest edge if inside
+        if math.abs(localPos.X) < halfX and math.abs(localPos.Z) < halfZ then
+            local distToEdges = {
+                north = halfZ - localPos.Z,
+                south = halfZ + localPos.Z,
+                east = halfX - localPos.X,
+                west = halfX + localPos.X
+            }
+            
+            local minDist = math.huge
+            local nearestEdge = "north"
+            
+            for edge, dist in pairs(distToEdges) do
+                if dist < minDist then
+                    minDist = dist
+                    nearestEdge = edge
+                end
+            end
+            
+            if nearestEdge == "north" then
+                clampedZ = halfZ
+            elseif nearestEdge == "south" then
+                clampedZ = -halfZ
+            elseif nearestEdge == "east" then
+                clampedX = halfX
+            else
+                clampedX = -halfX
+            end
+        end
+        
+        local nearestPoint = cf:PointToWorldSpace(Vector3.new(clampedX, 0, clampedZ))
+        
+        -- Jump boost
+        local state = humanoid:GetState()
+        if state ~= Enum.HumanoidStateType.Jumping and state ~= Enum.HumanoidStateType.Freefall then
+            humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+            task.wait(0.05)
+        end
+        
+        hrp.Velocity = Vector3.new(hrp.Velocity.X, 200, hrp.Velocity.Z)
+        task.wait(0.1)
+        hrp.CFrame = CFrame.new(nearestPoint.X, hrp.Position.Y, nearestPoint.Z)
+        task.wait(0.3)
+    end
+    
+    tpNearPlotIfFar(animalData)
+    task.wait(0.3)
+    
+    -- Adjust final position based on height
+    local finalPos
+    if highAnimal then
+        finalPos = Vector3.new(targetPos.X, 20, targetPos.Z)
+    else
+        finalPos = targetPos
+    end
+    
+    -- Apply decoration safety
+    finalPos = getSafeOutsideDecorPos(plot, finalPos, currentPos)
+    
+    hrp.CFrame = CFrame.new(finalPos)
+    
+    print("[TP] Teleported to: " .. animalData.name)
+    return true
+end
+
+-- ============================================================
+-- ANIMAL SCANNER
+-- ============================================================
+
+local allAnimalsCache = {}
+local lastAnimalData = {}
+
+local function getAnimalHash(animalList)
+    if not animalList then return "" end
+    local hash = ""
+    for slot, data in pairs(animalList) do
+        if type(data) == "table" then
+            hash = hash .. tostring(slot) .. tostring(data.Index) .. tostring(data.Mutation)
+        end
+    end
+    return hash
+end
+
+local function scanSinglePlot(plot)
+    pcall(function()        
+        local plotUID = plot.Name
+        local channel = Synchronizer:Get(plotUID)
+        if not channel then return end
+        
+        local animalList = channel:Get("AnimalList")
+        local currentHash = getAnimalHash(animalList)
+        if lastAnimalData[plotUID] == currentHash then
+            return
+        end
+        lastAnimalData[plotUID] = currentHash
+        
+        -- Remove old entries for this plot
+        for i = #allAnimalsCache, 1, -1 do
+            if allAnimalsCache[i].plot == plot.Name then
+                table.remove(allAnimalsCache, i)
+            end
+        end
+        
+        local owner = channel:Get("Owner")
+        if not owner or not Players:FindFirstChild(owner.Name) then
+            return
+        end
+        
+        local ownerName = owner and owner.Name or "Unknown"
+        if not animalList then return end
+        
+        for slot, animalData in pairs(animalList) do
+            if type(animalData) == "table" then
+                local animalName = animalData.Index
+                local animalInfo = AnimalsData[animalName]
+                if not animalInfo then continue end
+                
+                local rarity = animalInfo.Rarity
+                local rarityColor = (RaritiesData[rarity] and RaritiesData[rarity].Color) or Color3.fromRGB(255, 255, 255)
+                
+                local mutation = animalData.Mutation or "None"
+                local traits = (animalData.Traits and #animalData.Traits > 0) and table.concat(animalData.Traits, ", ") or "None"
+                
+                local genValue = AnimalsShared:GetGeneration(animalName, animalData.Mutation, animalData.Traits, nil)
+                local genText = "$" .. NumberUtils:ToString(genValue) .. "/s"
+                
+                table.insert(allAnimalsCache, {
+                    name = animalInfo.DisplayName or animalName,
+                    genText = genText,
+                    genValue = genValue,
+                    rarity = rarity,
+                    rarityColor = rarityColor,
+                    mutation = mutation,
+                    traits = traits,
+                    owner = ownerName,
+                    plot = plot.Name,
+                    slot = tostring(slot),
+                    uid = plot.Name .. "_" .. tostring(slot),
+                })
+            end
+        end
+        
+        -- Sort by highest gen value
+        table.sort(allAnimalsCache, function(a, b)
+            return a.genValue > b.genValue
+        end)
+    end)
+end
+
+local function initializePlotScanner()
+    local plots = workspace:WaitForChild("Plots", 8)
+    if not plots then
+        warn("⚠️ Plots folder not found!")
+        return
+    end
+    
+    -- Initial scan
+    for _, plot in ipairs(plots:GetChildren()) do
+        scanSinglePlot(plot)
+    end
+    
+    -- Listen for new plots
+    plots.ChildAdded:Connect(function(plot)
+        task.wait(0.5)
+        scanSinglePlot(plot)
+    end)
+    
+    -- Listen for removed plots
+    plots.ChildRemoved:Connect(function(plot)
+        for i = #allAnimalsCache, 1, -1 do
+            if allAnimalsCache[i].plot == plot.Name then
+                table.remove(allAnimalsCache, i)
+            end
+        end
+    end)
+    
+    -- Periodic rescan
+    while task.wait(5) do
+        for _, plot in ipairs(plots:GetChildren()) do
+            scanSinglePlot(plot)
+        end
+    end
+end
+
+-- ============================================================
+-- MAIN FUNCTION: TELEPORT TO BEST
+-- ============================================================
+
+local function teleportToBest()
+    if #allAnimalsCache == 0 then
+        print("[TP] No animals found yet!")
+        return
+    end
+    
+    -- Find the best animal that's NOT from your base
+    local bestAnimal = nil
+    for _, animalData in ipairs(allAnimalsCache) do
+        if not isMyBaseAnimal(animalData) then
+            bestAnimal = animalData
+            break
+        end
+    end
+    
+    if not bestAnimal then
+        print("[TP] No animals found outside your base!")
+        return
+    end
+    
+    print("[TP] Teleporting to best animal: " .. bestAnimal.name .. " (Gen: " .. bestAnimal.genText .. ")")
+    teleportToAnimal(bestAnimal)
+end
+
+-- ============================================================
+-- SETUP KEYBIND
+-- ============================================================
+
+local UserInputService = game:GetService("UserInputService")
+
+-- Set your desired key here (default is X)
+local TP_KEY = Enum.KeyCode.X
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    
+    if input.KeyCode == TP_KEY then
+        teleportToBest()
+    end
+end)
+
+-- ============================================================
+-- INITIALIZATION
+-- ============================================================
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+task.wait(1)
+
+-- Start scanner
+task.spawn(initializePlotScanner)
+
+print("[TP Script] Loaded! Press X to teleport to the best animal.")
